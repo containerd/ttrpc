@@ -478,7 +478,7 @@ func (c *serverConn) run(sctx context.Context) {
 					}
 					return nil
 				}
-				sh, err := c.server.services.handle(ctx, &req, respond)
+				sh, start, err := c.server.services.handle(ctx, &req, respond)
 				if err != nil {
 					status, _ := status.FromError(err)
 					if !sendStatus(mh.StreamID, status) {
@@ -487,8 +487,14 @@ func (c *serverConn) run(sctx context.Context) {
 					continue
 				}
 
-				streams.Store(id, sh)
+				// Register the stream and increment active before starting the
+				// handler, which may complete immediately and undo both.
+				// See https://github.com/containerd/ttrpc/issues/236.
+				if sh != nil {
+					streams.Store(id, sh)
+				}
 				atomic.AddInt32(&active, 1)
+				go start()
 			}
 			// TODO: else we must ignore this for future compat. log this?
 		}
