@@ -102,14 +102,18 @@ func (s *serviceSet) streamCall(ctx context.Context, stream StreamHandler, info 
 	return
 }
 
-func (s *serviceSet) handle(ctx context.Context, req *Request, respond func(*status.Status, []byte, bool, bool) error) (*streamHandler, error) {
+// handle resolves the request to a registered method or stream.
+// The caller must register the returned stream (if any) before calling
+// start to prevent cleanup from racing with registration.
+// See https://github.com/containerd/ttrpc/issues/236.
+func (s *serviceSet) handle(ctx context.Context, req *Request, respond func(*status.Status, []byte, bool, bool) error) (*streamHandler, func(), error) {
 	srv, ok := s.services[req.Service]
 	if !ok {
-		return nil, status.Errorf(codes.Unimplemented, "service %v", req.Service)
+		return nil, nil, status.Errorf(codes.Unimplemented, "service %v", req.Service)
 	}
 
 	if method, ok := srv.Methods[req.Method]; ok {
-		go func() {
+		start := func() {
 			ctx, cancel := getRequestContext(ctx, req)
 			defer cancel()
 
@@ -119,8 +123,8 @@ func (s *serviceSet) handle(ctx context.Context, req *Request, respond func(*sta
 			p, st := s.unaryCall(ctx, method, info, req.Payload)
 
 			respond(st, p, false, true)
-		}()
-		return nil, nil
+		}
+		return nil, start, nil
 	}
 	if stream, ok := srv.Streams[req.Method]; ok {
 		ctx, cancel := getRequestContext(ctx, req)
@@ -139,11 +143,11 @@ func (s *serviceSet) handle(ctx context.Context, req *Request, respond func(*sta
 			recv:    make(chan Unmarshaler, recvBuf),
 			info:    info,
 		}
-		go func() {
+		start := func() {
 			defer cancel()
 			p, st := s.streamCall(ctx, stream.Handler, info, sh)
 			respond(st, p, stream.StreamingServer, true)
-		}()
+		}
 
 		// Empty proto messages serialized to 0 payloads,
 		// so signatures like: rpc Stream(google.protobuf.Empty) returns (stream Data);
@@ -154,13 +158,15 @@ func (s *serviceSet) handle(ctx context.Context, req *Request, respond func(*sta
 				return protoUnmarshal(req.Payload, obj)
 			}
 			if err := sh.data(unmarshal); err != nil {
-				return nil, err
+				// start will never run, so release the derived context here.
+				cancel()
+				return nil, nil, err
 			}
 		}
 
-		return sh, nil
+		return sh, start, nil
 	}
-	return nil, status.Errorf(codes.Unimplemented, "method %v", req.Method)
+	return nil, nil, status.Errorf(codes.Unimplemented, "method %v", req.Method)
 }
 
 // streamRecvBufferSize is the buffer size for stream recv channels. It
