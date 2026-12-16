@@ -504,7 +504,9 @@ func (c *Client) NewStream(ctx context.Context, desc *StreamDesc, service, metho
 		Service: service,
 		Method:  method,
 		Payload: payload,
-		// TODO: metadata from context
+	}
+	if metadata, ok := GetMetadata(ctx); ok {
+		metadata.setRequest(request)
 	}
 	p, err := c.codec.Marshal(request)
 	if err != nil {
