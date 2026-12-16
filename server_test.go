@@ -25,6 +25,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -481,6 +482,93 @@ func TestServerConnectionsLeak(t *testing.T) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+}
+
+// TestServerRejectedRequestDoesNotDecrementActive verifies that responses to
+// rejected requests do not decrement the connection's active counter.
+func TestServerRejectedRequestDoesNotDecrementActive(t *testing.T) {
+	var (
+		ctx             = context.Background()
+		server          = mustServer(t)(NewServer())
+		addr, listener  = newTestListener(t)
+		client, cleanup = newTestClient(t, addr)
+		serviceName     = "activeService"
+		started         = make(chan struct{}, 2)
+		releaseFirst    = make(chan struct{})
+		releaseSecond   = make(chan struct{})
+		callSeq         int32
+	)
+
+	defer cleanup()
+	defer listener.Close()
+
+	server.Register(serviceName, map[string]Method{
+		"Block": func(_ context.Context, unmarshal func(any) error) (any, error) {
+			var req internal.TestPayload
+			if err := unmarshal(&req); err != nil {
+				return nil, err
+			}
+			n := atomic.AddInt32(&callSeq, 1)
+			started <- struct{}{}
+			if n == 1 {
+				<-releaseFirst
+			} else {
+				<-releaseSecond
+			}
+			return &internal.TestPayload{}, nil
+		},
+	})
+
+	go server.Serve(ctx, listener)
+	defer server.Close()
+
+	// A rejected request never increments active.
+	if err := client.Call(ctx, serviceName, "NoSuchMethod", &internal.TestPayload{}, &internal.TestPayload{}); err == nil {
+		t.Fatal("expected error calling an unregistered method")
+	}
+
+	// Start two blocking requests so one remains active after the first ends.
+	errs := make(chan error, 2)
+	for range 2 {
+		go func() {
+			errs <- client.Call(ctx, serviceName, "Block", &internal.TestPayload{}, &internal.TestPayload{})
+		}()
+	}
+	<-started
+	<-started
+
+	// Let the first handler complete and wait for its call to return.
+	close(releaseFirst)
+	if err := <-errs; err != nil {
+		t.Fatalf("unexpected error from first blocking call: %v", err)
+	}
+
+	// Force the response loop to refresh the connection state.
+	if err := client.Call(ctx, serviceName, "NoSuchMethod2", &internal.TestPayload{}, &internal.TestPayload{}); err == nil {
+		t.Fatal("expected error calling an unregistered method")
+	}
+
+	state, ok := firstConnState(server)
+	if !ok {
+		t.Fatal("no server connection found")
+	}
+	if state != connStateActive {
+		t.Fatalf("expected connection to be active while a request is still in flight, got %v", state)
+	}
+
+	close(releaseSecond)
+	if err := <-errs; err != nil {
+		t.Fatalf("unexpected error from second blocking call: %v", err)
+	}
+}
+
+func firstConnState(server *Server) (connState, bool) {
+	server.mu.Lock()
+	defer server.mu.Unlock()
+	for c := range server.connections {
+		return c.getState()
+	}
+	return 0, false
 }
 
 func BenchmarkRoundTrip(b *testing.B) {

@@ -103,7 +103,7 @@ func (s *serviceSet) streamCall(ctx context.Context, stream StreamHandler, info 
 }
 
 // handle resolves the request to a registered method or stream.
-// The caller must register the returned stream (if any) before calling
+// The caller must register the returned handler (nil for unary requests) before calling
 // start to prevent cleanup from racing with registration.
 // See https://github.com/containerd/ttrpc/issues/236.
 func (s *serviceSet) handle(ctx context.Context, req *Request, respond func(*status.Status, []byte, bool, bool) error) (*streamHandler, func(), error) {

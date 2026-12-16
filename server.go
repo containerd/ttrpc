@@ -343,7 +343,7 @@ func (c *serverConn) run(sctx context.Context) {
 		responses              = make(chan response)
 		recvErr                = make(chan error, 1)
 		done                   = make(chan struct{})
-		streams                = sync.Map{}
+		requests               = sync.Map{} // streamID -> *streamHandler, nil for unary
 		active       int32
 		lastStreamID uint32
 	)
@@ -408,14 +408,21 @@ func (c *serverConn) run(sctx context.Context) {
 			}
 
 			if mh.Type == messageTypeData {
-				i, ok := streams.Load(mh.StreamID)
+				i, ok := requests.Load(mh.StreamID)
 				if !ok {
 					if !sendStatus(mh.StreamID, status.Newf(codes.InvalidArgument, "StreamID is no longer active")) {
 						return
 					}
 					continue
 				}
-				sh := i.(*streamHandler)
+				sh, ok := i.(*streamHandler)
+				if !ok || sh == nil {
+					// Unary requests have a nil handler and cannot receive data.
+					if !sendStatus(mh.StreamID, status.Newf(codes.InvalidArgument, "cannot send data to a unary request")) {
+						return
+					}
+					continue
+				}
 				if mh.Flags&flagNoData != flagNoData {
 					unmarshal := func(obj any) error {
 						err := protoUnmarshal(p, obj)
@@ -487,12 +494,11 @@ func (c *serverConn) run(sctx context.Context) {
 					continue
 				}
 
-				// Register the stream and increment active before starting the
+				// Register the request and increment active before starting the
 				// handler, which may complete immediately and undo both.
+				// Unary requests are tracked with a nil handler.
 				// See https://github.com/containerd/ttrpc/issues/236.
-				if sh != nil {
-					streams.Store(id, sh)
-				}
+				requests.Store(id, sh)
 				atomic.AddInt32(&active, 1)
 				go start()
 			}
@@ -553,8 +559,9 @@ func (c *serverConn) run(sctx context.Context) {
 				// The ttrpc protocol currently does not support the case where
 				// the server is localClosed but not remoteClosed. Once the server
 				// is closing, the whole stream may be considered finished
-				streams.Delete(response.id)
-				atomic.AddInt32(&active, -1)
+				if _, loaded := requests.LoadAndDelete(response.id); loaded {
+					atomic.AddInt32(&active, -1)
+				}
 			}
 		case err := <-recvErr:
 			// TODO(stevvooe): Not wildly clear what we should do in this
