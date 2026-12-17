@@ -34,7 +34,7 @@ func Test_MethodFullNameGeneration(t *testing.T) {
 }
 
 // TestHandleDefersUnaryStart verifies that handle returns a start function
-// without running the handler, so the caller can register the stream first.
+// without running the handler, so the caller can register the request first.
 func TestHandleDefersUnaryStart(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ss := newServiceSet(defaultServerInterceptor)
