@@ -18,6 +18,8 @@ package ttrpc
 
 import (
 	"context"
+	"errors"
+	"net"
 	"testing"
 	"time"
 
@@ -68,5 +70,74 @@ func TestUserOnCloseWait(t *testing.T) {
 
 	if err := client.UserOnCloseWait(ctx); err != nil {
 		t.Fatalf("expected error nil , but got %v", err)
+	}
+}
+
+// blockingWriteConn signals on writeStarted when a Write begins. Combined with
+// a peer that never reads, the Write blocks until the connection is closed.
+type blockingWriteConn struct {
+	net.Conn
+	writeStarted chan struct{}
+}
+
+func (c *blockingWriteConn) Write(b []byte) (int, error) {
+	select {
+	case c.writeStarted <- struct{}{}:
+	default:
+	}
+	return c.Conn.Write(b)
+}
+
+func TestClientSendLockHonorsContext(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		call func(context.Context, *Client) error
+	}{
+		{
+			name: "Call",
+			call: func(ctx context.Context, c *Client) error {
+				return c.Call(ctx, serviceName, "Test", &internal.TestPayload{}, &internal.TestPayload{})
+			},
+		},
+		{
+			name: "NewStream",
+			call: func(ctx context.Context, c *Client) error {
+				_, err := c.NewStream(ctx, &StreamDesc{StreamingClient: true}, serviceName, "Test", nil)
+				return err
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			local, remote := net.Pipe()
+			defer remote.Close()
+
+			conn := &blockingWriteConn{Conn: local, writeStarted: make(chan struct{}, 1)}
+			client := NewClient(conn)
+			defer client.Close()
+
+			// The first call has no deadline and blocks writing to a peer
+			// that never reads, holding the client's send lock.
+			go tc.call(context.Background(), client)
+			select {
+			case <-conn.writeStarted:
+			case <-time.After(5 * time.Second):
+				t.Fatal("first call did not start writing")
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			defer cancel()
+
+			errCh := make(chan error, 1)
+			go func() { errCh <- tc.call(ctx, client) }()
+
+			select {
+			case err := <-errCh:
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("expected %v, got %v", context.DeadlineExceeded, err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("second call did not honor its context while waiting for the send lock")
+			}
+		})
 	}
 }

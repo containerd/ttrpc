@@ -42,7 +42,7 @@ type Client struct {
 	streamLock   sync.RWMutex
 	streams      map[streamID]*stream
 	nextStreamID streamID
-	sendLock     sync.Mutex
+	sendLock     chan struct{}
 
 	ctx    context.Context
 	closed func()
@@ -117,6 +117,7 @@ func NewClient(conn net.Conn, opts ...ClientOpts) *Client {
 		channel:         channel,
 		streams:         make(map[streamID]*stream),
 		nextStreamID:    1,
+		sendLock:        make(chan struct{}, 1),
 		closed:          cancel,
 		ctx:             ctx,
 		userCloseFunc:   func() {},
@@ -135,9 +136,34 @@ func NewClient(conn net.Conn, opts ...ClientOpts) *Client {
 	return c
 }
 
-func (c *Client) send(sid uint32, mt messageType, flags uint8, b []byte) error {
-	c.sendLock.Lock()
-	defer c.sendLock.Unlock()
+// lockSend acquires sendLock, giving up if ctx is done first. The lock is
+// taken without blocking when it is free, so an already expired context
+// does not change the behavior of an uncontended send.
+func (c *Client) lockSend(ctx context.Context) error {
+	select {
+	case c.sendLock <- struct{}{}:
+		return nil
+	default:
+	}
+	select {
+	case c.sendLock <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.ctx.Done():
+		return ErrClosed
+	}
+}
+
+func (c *Client) unlockSend() {
+	<-c.sendLock
+}
+
+func (c *Client) send(ctx context.Context, sid uint32, mt messageType, flags uint8, b []byte) error {
+	if err := c.lockSend(ctx); err != nil {
+		return err
+	}
+	defer c.unlockSend()
 	return c.channel.send(sid, mt, flags, b)
 }
 
@@ -214,7 +240,7 @@ func (cs *clientStream) CloseSend() error {
 	if cs.localClosed {
 		return ErrStreamClosed
 	}
-	err := cs.s.send(messageTypeData, flagRemoteClosed|flagNoData, nil)
+	err := cs.s.send(cs.ctx, messageTypeData, flagRemoteClosed|flagNoData, nil)
 	if err != nil {
 		return filterCloseErr(err)
 	}
@@ -241,7 +267,7 @@ func (cs *clientStream) SendMsg(m any) error {
 		}
 	}
 
-	err = cs.s.send(messageTypeData, 0, payload)
+	err = cs.s.send(cs.ctx, messageTypeData, 0, payload)
 	if err != nil {
 		return filterCloseErr(err)
 	}
@@ -386,14 +412,16 @@ func (c *Client) receiveLoop() error {
 
 // createStream creates a new stream and registers it with the client
 // Introduce stream types for multiple or single response
-func (c *Client) createStream(flags uint8, b []byte, recvBuf int) (*stream, error) {
+func (c *Client) createStream(ctx context.Context, flags uint8, b []byte, recvBuf int) (*stream, error) {
 	// sendLock must be held across both allocation of the stream ID and sending it across the wire.
 	// This ensures that new stream IDs sent on the wire are always increasing, which is a
 	// requirement of the TTRPC protocol.
 	// This use of sendLock could be split into another mutex that covers stream creation + first send,
 	// and just use sendLock to guard writing to the wire, but for now it seems simpler to have fewer mutexes.
-	c.sendLock.Lock()
-	defer c.sendLock.Unlock()
+	if err := c.lockSend(ctx); err != nil {
+		return nil, err
+	}
+	defer c.unlockSend()
 
 	// Check if closed since lock acquired to prevent adding
 	// anything after cleanup completes
@@ -517,7 +545,7 @@ func (c *Client) NewStream(ctx context.Context, desc *StreamDesc, service, metho
 	} else {
 		flags = flagRemoteClosed
 	}
-	s, err := c.createStream(flags, p, streamRecvBufferSize)
+	s, err := c.createStream(ctx, flags, p, streamRecvBufferSize)
 	if err != nil {
 		return nil, err
 	}
@@ -536,7 +564,7 @@ func (c *Client) dispatch(ctx context.Context, req *Request, resp *Response) err
 		return err
 	}
 
-	s, err := c.createStream(0, p, 1)
+	s, err := c.createStream(ctx, 0, p, 1)
 	if err != nil {
 		return err
 	}
