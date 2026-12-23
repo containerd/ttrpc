@@ -103,7 +103,8 @@ func (m MD) setRequest(r *Request) {
 
 func (m MD) fromRequest(r *Request) {
 	for _, kv := range r.Metadata {
-		m[kv.Key] = append(m[kv.Key], kv.Value)
+		key := strings.ToLower(kv.Key)
+		m[key] = append(m[key], kv.Value)
 	}
 }
 

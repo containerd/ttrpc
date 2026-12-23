@@ -109,6 +109,31 @@ func TestMetadataContext(t *testing.T) {
 	}
 }
 
+func TestMetadataFromRequestMixedCaseKey(t *testing.T) {
+	req := &Request{
+		Metadata: []*KeyValue{
+			{Key: "X-Trace", Value: "1"},
+			{Key: "x-trace", Value: "2"},
+		},
+	}
+
+	ctx, cancel := getRequestContext(context.Background(), req)
+	defer cancel()
+
+	md, ok := GetMetadata(ctx)
+	if !ok {
+		t.Fatal("metadata not found")
+	}
+	if list, ok := md.Get("X-Trace"); !ok {
+		t.Error("key not found")
+	} else if len(list) != 2 || list[0] != "1" || list[1] != "2" {
+		t.Errorf("unexpected values: %v", list)
+	}
+	if v, ok := GetMetadataValue(ctx, "x-trace"); !ok || v != "1" {
+		t.Errorf("unexpected value: %q, %v", v, ok)
+	}
+}
+
 func TestMetadataClone(t *testing.T) {
 	var metadata MD
 	m2 := metadata.Clone()
