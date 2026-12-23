@@ -118,6 +118,47 @@ func TestStreamClient(t *testing.T) {
 	}
 }
 
+func TestStreamClientMetadata(t *testing.T) {
+	var (
+		ctx             = context.Background()
+		server          = mustServer(t)(NewServer())
+		addr, listener  = newTestListener(t)
+		client, cleanup = newTestClient(t, addr)
+		serviceName     = "streamService"
+	)
+
+	defer listener.Close()
+	defer cleanup()
+
+	desc := &ServiceDesc{
+		Streams: map[string]Stream{
+			"MetadataStream": {
+				Handler: func(ctx context.Context, _ StreamServer) (any, error) {
+					v, _ := GetMetadataValue(ctx, "foo")
+					return &internal.EchoPayload{Msg: v}, nil
+				},
+			},
+		},
+	}
+	server.RegisterService(serviceName, desc)
+
+	go server.Serve(ctx, listener)
+	defer server.Shutdown(ctx)
+
+	ctx = WithMetadata(ctx, MD{"foo": []string{"bar"}})
+	stream, err := client.NewStream(ctx, &StreamDesc{}, serviceName, "MetadataStream", &internal.EchoPayload{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var resp internal.EchoPayload
+	if err := stream.RecvMsg(&resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Msg != "bar" {
+		t.Fatalf("unexpected metadata value in stream handler: %q, expected %q", resp.Msg, "bar")
+	}
+}
+
 // TestStreamHandlerContextCancelOnReturn verifies that the context passed
 // to a stream handler is cancelled once the handler returns. Without this,
 // goroutines that the handler spawned and parked on `<-ctx.Done()` (for
